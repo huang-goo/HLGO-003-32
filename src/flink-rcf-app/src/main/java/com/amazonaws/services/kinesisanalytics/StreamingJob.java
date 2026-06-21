@@ -10,6 +10,13 @@ import com.amazonaws.services.kinesisanalytics.operators.AnomalyDetector;
 import com.amazonaws.services.kinesisanalytics.operators.AnomalyJsonToTimestreamPayloadFn;
 import com.amazonaws.services.kinesisanalytics.operators.CountMeasuresWindowFunction;
 import com.amazonaws.services.kinesisanalytics.runtime.KinesisAnalyticsRuntime;
+import com.amazonaws.services.kinesisanalytics.streaming.DynamicShardConfigManager;
+import com.amazonaws.services.kinesisanalytics.streaming.PriorityMergeOperator;
+import com.amazonaws.services.kinesisanalytics.streaming.PriorityRateLimiter;
+import com.amazonaws.services.kinesisanalytics.streaming.RateLimitProcessFunction;
+import com.amazonaws.services.kinesisanalytics.streaming.StreamConfig;
+import com.amazonaws.services.kinesisanalytics.streaming.StreamConfigParser;
+import com.amazonaws.services.kinesisanalytics.streaming.TaggedElement;
 import com.amazonaws.services.kinesisanalytics.utils.ParameterToolUtils;
 import com.amazonaws.services.timestream.TimestreamSink;
 import com.amazonaws.services.timestream.TimestreamInitializer;
@@ -82,16 +89,19 @@ public class StreamingJob extends AnomalyDetector {
 	private static final String DEFAULT_REGION_NAME = "eu-central-1";
 	private static final String sideOutputDeliveryStreamName = "flinkSideDeliveryStream";
 
+	private static final long STARVATION_TIMEOUT_MILLIS = 30_000L;
+	private static final long LATENCY_SLA_MILLIS = 5_000L;
+	private static final int MERGE_BUFFER_CAPACITY = 10_000;
+	private static final long SHARD_ADJUSTMENT_INTERVAL_MILLIS = 30_000L;
+	private static final long METRICS_REPORT_INTERVAL_MS = 60_000L;
+	private static final double PREEMPTION_FACTOR = 0.7;
+
 	public static DataStream<String> createKinesisSource(StreamExecutionEnvironment env, ParameterTool parameter)
 			throws Exception {
 
-		// set Kinesis consumer properties
 		Properties kinesisConsumerConfig = new Properties();
-		// set the region the Kinesis stream is located in
 		kinesisConsumerConfig.setProperty(AWSConfigConstants.AWS_REGION,
 				parameter.get("KinesisRegion", DEFAULT_REGION_NAME));
-		// obtain credentials through the DefaultCredentialsProviderChain, which
-		// includes the instance metadata
 		kinesisConsumerConfig.setProperty(AWSConfigConstants.AWS_CREDENTIALS_PROVIDER, "AUTO");
 
 		String adaptiveReadSettingStr = parameter.get("SHARD_USE_ADAPTIVE_READS", "false");
@@ -99,26 +109,127 @@ public class StreamingJob extends AnomalyDetector {
 		if (adaptiveReadSettingStr.equals("true")) {
 			kinesisConsumerConfig.setProperty(ConsumerConfigConstants.SHARD_USE_ADAPTIVE_READS, "true");
 		} else {
-			// poll new events from the Kinesis stream once every second
 			kinesisConsumerConfig.setProperty(ConsumerConfigConstants.SHARD_GETRECORDS_INTERVAL_MILLIS,
 					parameter.get("SHARD_GETRECORDS_INTERVAL_MILLIS", "1000"));
-			// max records to get in shot
 			kinesisConsumerConfig.setProperty(ConsumerConfigConstants.SHARD_GETRECORDS_MAX,
 					parameter.get("SHARD_GETRECORDS_MAX", "10000"));
-			
 			kinesisConsumerConfig.setProperty(ConsumerConfigConstants.STREAM_INITIAL_POSITION, "LATEST");
 		}
 
-		// create Kinesis source
 		DataStream<String> kinesisStream = env.addSource(new FlinkKinesisConsumer<>(
-				// read events from the Kinesis stream passed in as a parameter
 				parameter.get("InputStreamName", DEFAULT_STREAM_NAME),
-				// deserialize events with EventSchema
 				new SimpleStringSchema(),
-				// using the previously defined properties
 				kinesisConsumerConfig)).name("KinesisSource");
 
 		return kinesisStream;
+	}
+
+	public static DataStream<TaggedElement> createKinesisSource(
+			StreamExecutionEnvironment env,
+			List<StreamConfig> streamConfigs,
+			PriorityRateLimiter rateLimiter,
+			DynamicShardConfigManager shardConfigManager) throws Exception {
+
+		if (streamConfigs == null || streamConfigs.isEmpty()) {
+			throw new IllegalArgumentException("streamConfigs must not be null or empty");
+		}
+
+		if (streamConfigs.size() == 1) {
+			return createSingleStreamSource(env, streamConfigs.get(0));
+		}
+
+		return createMultiStreamSource(env, streamConfigs, rateLimiter, shardConfigManager);
+	}
+
+	private static DataStream<TaggedElement> createSingleStreamSource(
+			StreamExecutionEnvironment env, StreamConfig config) throws Exception {
+
+		Properties consumerProps = buildConsumerProperties(config);
+
+		DataStream<String> rawStream = env.addSource(new FlinkKinesisConsumer<>(
+				config.getStreamName(),
+				new SimpleStringSchema(),
+				consumerProps)).name("KinesisSource-" + config.getStreamName());
+
+		return rawStream.process(new ProcessFunction<String, TaggedElement>() {
+			@Override
+			public void processElement(String value, Context ctx, Collector<TaggedElement> out) {
+				out.collect(new TaggedElement(
+						config.getStreamName(),
+						config.getPriority(),
+						System.currentTimeMillis(),
+						value));
+			}
+		}).name("Tag-" + config.getStreamName());
+	}
+
+	private static DataStream<TaggedElement> createMultiStreamSource(
+			StreamExecutionEnvironment env,
+			List<StreamConfig> streamConfigs,
+			PriorityRateLimiter rateLimiter,
+			DynamicShardConfigManager shardConfigManager) throws Exception {
+
+		List<DataStream<TaggedElement>> taggedStreams = new ArrayList<>();
+
+		for (StreamConfig config : streamConfigs) {
+			Properties consumerProps = buildConsumerProperties(config);
+
+			DataStream<String> rawStream = env.addSource(new FlinkKinesisConsumer<>(
+					config.getStreamName(),
+					new SimpleStringSchema(),
+					consumerProps)).name("KinesisSource-" + config.getStreamName());
+
+			DataStream<TaggedElement> taggedStream = rawStream.process(
+					new ProcessFunction<String, TaggedElement>() {
+						@Override
+						public void processElement(String value, Context ctx, Collector<TaggedElement> out) {
+							out.collect(new TaggedElement(
+									config.getStreamName(),
+									config.getPriority(),
+									System.currentTimeMillis(),
+									value));
+						}
+					}).name("Tag-" + config.getStreamName());
+
+			taggedStreams.add(taggedStream);
+		}
+
+		DataStream<TaggedElement> unionStream = taggedStreams.get(0);
+		for (int i = 1; i < taggedStreams.size(); i++) {
+			unionStream = unionStream.union(taggedStreams.get(i));
+		}
+
+		DataStream<TaggedElement> rateLimitedStream = unionStream.process(
+				new RateLimitProcessFunction(rateLimiter, shardConfigManager, METRICS_REPORT_INTERVAL_MS))
+				.name("RateLimiter");
+
+		SingleOutputStreamOperator<TaggedElement> mergedStream = rateLimitedStream.process(
+				new PriorityMergeOperator(STARVATION_TIMEOUT_MILLIS, MERGE_BUFFER_CAPACITY, LATENCY_SLA_MILLIS))
+				.name("PriorityMerge");
+
+		DataStream<TaggedElement> latencyBreaches = mergedStream.getSideOutput(
+				PriorityMergeOperator.getLatencyBreachOutputTag());
+
+		return mergedStream;
+	}
+
+	private static Properties buildConsumerProperties(StreamConfig config) {
+		Properties props = new Properties();
+		props.setProperty(AWSConfigConstants.AWS_REGION, config.getRegion());
+		props.setProperty(AWSConfigConstants.AWS_CREDENTIALS_PROVIDER, "AUTO");
+		props.setProperty(ConsumerConfigConstants.SHARD_GETRECORDS_INTERVAL_MILLIS,
+				String.valueOf(config.getShardGetRecordsIntervalMillis()));
+		props.setProperty(ConsumerConfigConstants.SHARD_GETRECORDS_MAX,
+				String.valueOf(config.getShardGetRecordsMax()));
+		props.setProperty(ConsumerConfigConstants.STREAM_INITIAL_POSITION, config.getInitialPosition());
+
+		if (config.getCustomProperties() != null) {
+			for (String key : config.getCustomProperties().stringPropertyNames()) {
+				props.setProperty(key, config.getCustomProperties().getProperty(key));
+			}
+		}
+
+		return props;
 	}
 
 	private static FlinkKinesisFirehoseProducer<String> createFirehoseSinkFromStaticConfig(ParameterTool parameter) {
@@ -134,21 +245,17 @@ public class StreamingJob extends AnomalyDetector {
 	@SuppressWarnings({ "serial" })
 	public static void main(String[] args) throws Exception {
 		
-		// set up the execution environment
 		final StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
 		env.setRestartStrategy(RestartStrategies.fixedDelayRestart(
-				  5, // number of restart attempts
-				  Time.of(10, TimeUnit.SECONDS) // delay
+				  5,
+				  Time.of(10, TimeUnit.SECONDS)
 		));
 
-		// setup parameter handling
 		ParameterTool parameter;
 
 	    if (env instanceof LocalStreamEnvironment) {
-	      // read parameters from command line
 	    	parameter = ParameterToolUtils.fromArgsAndApplicationProperties(args);
 	    } else {
-	      // read parameters set in KDA
 	      Map<String, Properties> applicationProperties = KinesisAnalyticsRuntime.getApplicationProperties();
 
 	      Properties flinkProperties = applicationProperties.get("FlinkApplicationProperties");
@@ -163,6 +270,7 @@ public class StreamingJob extends AnomalyDetector {
 		String nl = "\n";
 		
 		params.add(nl+"InputStreamName: "+parameter.get("InputStreamName")+nl);
+		params.add("InputStreamNames: "+parameter.get("InputStreamNames","")+nl);
 		params.add("SideCSVDeliveryStreamName: "+parameter.get("SideCSVDeliveryStreamName")+nl);
 		params.add("TimeStreamRegion: "+parameter.get("TimeStreamRegion")+nl);
 		params.add("TimeStreamDbName: "+parameter.get("TimeStreamDbName")+nl);
@@ -182,33 +290,98 @@ public class StreamingJob extends AnomalyDetector {
 		String region = parameter.get("TimeStreamRegion", "eu-central-1").toString();
 		String databaseName = parameter.get("TimeStreamDbName", "kdaflink").toString();
 		String tableName = parameter.get("TimeStreamTableName", "kinesisdata1").toString();
-		//String tableName2 = parameter.get("TimeStreamTableName", "kinesisdata2").toString();
 		int batchSize = Integer.parseInt(parameter.get("TimeStreamIngestBatchSize", "50"));
 
 		TimestreamInitializer timestreamInitializer = new TimestreamInitializer(region);
 		timestreamInitializer.createDatabase(databaseName);
 		timestreamInitializer.createTable(databaseName, tableName);
-		//timestreamInitializer.createTable(databaseName, tableName2);
+
+		List<StreamConfig> streamConfigs = StreamConfigParser.parse(parameter);
 
 		final OutputTag<String> outputTag = new OutputTag<String>("side-output") {};
+
+		if (streamConfigs.size() > 1) {
+			runMultiStreamPipeline(env, parameter, streamConfigs, region, databaseName, tableName, batchSize, outputTag);
+		} else {
+			runSingleStreamPipeline(env, parameter, region, databaseName, tableName, batchSize, outputTag);
+		}
+
+		System.out.println(env.getExecutionPlan());
+		
+		env.execute("Amazon Timestream Flink Anomaly Detection Sink");
+	}
+
+	private static void runMultiStreamPipeline(
+			StreamExecutionEnvironment env,
+			ParameterTool parameter,
+			List<StreamConfig> streamConfigs,
+			String region, String databaseName, String tableName, int batchSize,
+			OutputTag<String> outputTag) throws Exception {
+
+		int totalCapacity = streamConfigs.stream()
+				.mapToInt(StreamConfig::getRateLimitPerSec)
+				.min()
+				.orElse(Integer.MAX_VALUE) * streamConfigs.size();
+
+		PriorityRateLimiter rateLimiter = new PriorityRateLimiter(
+				streamConfigs, totalCapacity, STARVATION_TIMEOUT_MILLIS, PREEMPTION_FACTOR);
+
+		DynamicShardConfigManager shardConfigManager = new DynamicShardConfigManager(
+				streamConfigs, SHARD_ADJUSTMENT_INTERVAL_MILLIS);
+		shardConfigManager.start();
+
+		Runtime.getRuntime().addShutdownHook(new Thread(shardConfigManager::stop));
+
+		DataStream<TaggedElement> taggedSource = createKinesisSource(env, streamConfigs, rateLimiter, shardConfigManager);
+
+		DataStream<String> input = taggedSource.process(
+				new ProcessFunction<TaggedElement, String>() {
+					@Override
+					public void processElement(TaggedElement element, Context ctx, Collector<String> out) throws Exception {
+						out.collect(element.getPayload());
+						JsonNode jsonTree = new ObjectMapper().readTree(element.getPayload());
+						Builder csvSchemaBuilder = CsvSchema.builder();
+						jsonTree.fieldNames().forEachRemaining(fieldName -> {csvSchemaBuilder.addColumn(fieldName);});
+						CsvSchema csvSchema = csvSchemaBuilder.build();
+						CsvMapper csvMapper = new CsvMapper();
+						String csvOut = csvMapper.writerFor(JsonNode.class)
+						  .with(csvSchema)
+						  .writeValueAsString(jsonTree);
+						ctx.output(outputTag, csvOut);
+					}
+				}).name("TaggedCsvEmitter");
+
+		DataStream<List<TimestreamPoint>> mainStream = taggedSource
+				.map(element -> element.getPayload())
+				.map(new AnomalyJsonToTimestreamPayloadFn(parameter)).name("MaptoTimestreamPayload");
+
+		mainStream.countWindowAll(50, 50).process(new CountMeasuresWindowFunction()).name("CountMeasuresWindowFunction");
+
+		mainStream.addSink(new TimestreamSink(region, databaseName, tableName, batchSize)).name("TimeStreamSink");
+
+		DataStream<String> sideStream = ((SingleOutputStreamOperator<String>) input).getSideOutput(outputTag);
+		sideStream.addSink(createFirehoseSinkFromStaticConfig(parameter)).name("FireHoseSink");
+	}
+
+	private static void runSingleStreamPipeline(
+			StreamExecutionEnvironment env,
+			ParameterTool parameter,
+			String region, String databaseName, String tableName, int batchSize,
+			OutputTag<String> outputTag) throws Exception {
 
 		DataStream<String> input = createKinesisSource(env, parameter)
 				.process(new ProcessFunction<String, String>() {
 				@Override
 				public void processElement(String value, Context ctx, Collector<String> out) throws Exception {
-					// emit data to regular output
 					out.collect(value);
-					// JSON->CSV
 					JsonNode jsonTree = new ObjectMapper().readTree(value);
 					Builder csvSchemaBuilder = CsvSchema.builder();
-					//JsonNode firstObject = jsonTree.elements().next();
 					jsonTree.fieldNames().forEachRemaining(fieldName -> {csvSchemaBuilder.addColumn(fieldName);} );
 					CsvSchema csvSchema = csvSchemaBuilder.build();
 					CsvMapper csvMapper = new CsvMapper();
 					String csvOut = csvMapper.writerFor(JsonNode.class)
 					  .with(csvSchema)
 					  .writeValueAsString(jsonTree);
-					// emit data to side output
 					ctx.output(outputTag, csvOut);
 				}
 			}).name("rawCsvEmitter");
@@ -216,39 +389,12 @@ public class StreamingJob extends AnomalyDetector {
 		DataStream<List<TimestreamPoint>> mainStream = createKinesisSource(env, parameter)
 				.map(new AnomalyJsonToTimestreamPayloadFn(parameter)).name("MaptoTimestreamPayload");
 		
-		
-		mainStream.countWindowAll(50, 50).process(new CountMeasuresWindowFunction()) .name("CountMeasuresWindowFunction");
+		mainStream.countWindowAll(50, 50).process(new CountMeasuresWindowFunction()).name("CountMeasuresWindowFunction");
 
-		/*
-		 * Experimental DTW pattern finder routines...
-		 * 
-		 * DataStream<List<TimestreamPoint>> patternFinderStream = mainStream
-		 * .countWindowAll(166, 20)
-		 * //.windowAll(SlidingEventTimeWindows.of(Time.seconds(35), Time.seconds(10)))
-		 * 
-		 * .process(new DtwProcessWindowFunction()) .name("DtwProcessWindowFunction");
-		 */
-		
-
-		// this `sink` will define the ingestion to timestream
 		mainStream.addSink(new TimestreamSink(region, databaseName, tableName, batchSize)).name("TimeStreamSink");
-		
-		/*
-		 * Experimental DTW pattern finder routines
-		 * 
-		 * patternFinderStream.addSink(new TimestreamSink(region, databaseName, tableName2, batchSize)).name("TimeStreamSink2");
-		 */
 
-		// this side-`sink` will forward data to an existing firehose delivery stream
-		// (->S3)
 		DataStream<String> sideStream = ((SingleOutputStreamOperator<String>) input).getSideOutput(outputTag);
 		sideStream.addSink(createFirehoseSinkFromStaticConfig(parameter)).name("FireHoseSink");
-
-		System.out.println(env.getExecutionPlan());
-		
-		// execute program
-		env.execute("Amazon Timestream Flink Anomaly Detection Sink");
-
 	}
 
 }
